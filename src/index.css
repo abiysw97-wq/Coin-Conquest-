@@ -1,0 +1,91 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --color-emerald-primary: #0F6A50;
+  --color-emerald-deep: #0A4D3A;
+  --color-emerald-vibrant: #158565;
+  --color-emerald-container: #D5EDE3;
+  --color-emerald-on-container: #053829;
+  --color-amber-secondary: #C26B27;
+  --color-teal-tertiary: #1D6E73;
+  --color-warm-alabaster: #F6F7F5;
+  --color-soft-sage: #EDF0EC;
+  --color-hairline-light: #E2E7E3;
+  --color-outline-light: #C9D1CC;
+  --color-ink-dark: #141C18;
+  --color-muted-pine: #55625B;
+  --color-rose-error: #B9382C;
+
+  --color-emerald-primary-dark: #5AD4AC;
+  --color-emerald-on-primary-dark: #043828;
+  --color-emerald-container-dark: #154C3B;
+  --color-emerald-on-container-dark: #C2F2E0;
+  --color-deep-pine: #0E1411;
+  --color-charcoal-pine: #161E1A;
+  --color-elevated-pine: #212B26;
+  --color-hairline-dark: #28332D;
+  --color-outline-dark: #3E4C44;
+  --color-mist-white: #E9EFEA;
+  --color-soft-lichen: #A0B0A7;
+  --color-rose-error-dark: #F28B82;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    -webkit-tap-highlight-color: transparent;
+    overscroll-behavior-y: none;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100dvh;
+    background-color: #F6F7F5;
+    color: #141C18;
+  }
+
+  .dark body {
+    background-color: #0E1411;
+    color: #E9EFEA;
+  }
+
+  button,
+  [role="button"] {
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.font-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+
+.safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
