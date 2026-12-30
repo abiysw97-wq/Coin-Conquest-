@@ -172,8 +172,11 @@ const STRIP_PHONE_REGEX =
   /(?:\+?62|0)\s*[-.]?\s*\d{2,4}(?:[-.\s]+\d{3,4}){1,3}\b|\b0\d{8,12}\b/g;
 const STRIP_BARE_LONG_REF_REGEX = /(?<![A-Za-z$€£¥₩₹฿₱₫]\s)\b\d{9,}\b/g;
 
-const ISO_DATE_REGEX = /\b(20\d{2})[-/](0?[1-9]|1[0-2])[-/](0?[1-9]|[12]\d|3[01])\b/;
-const DMY_DATE_REGEX = /\b(0?[1-9]|[12]\d|3[01])[-/](0?[1-9]|1[0-2])[-/](20\d{2}|\d{2})\b/;
+const ISO_DATE_REGEX = /\b(20\d{2})\s*[-/.]\s*(0?[1-9]|1[0-2])\s*[-/.]\s*(0?[1-9]|[12]\d|3[01])\b/g;
+const NUMERIC_DATE_REGEX = /\b(\d{1,2})\s*[-/.]\s*(\d{1,2})\s*[-/.]\s*(20\d{2}|\d{2})\b/g;
+const DATE_LABEL_LINE_REGEX = /\b(?:tanggal|tgl|date|waktu|time|trx\s*date|transaction\s*date)\b/i;
+const INDONESIAN_DATE_CONTEXT_REGEX =
+  /\b(?:rp|idr|qris|bca|mybca|m-bca|seabank|sea\s*bank|gopay|go-pay|ovo|dana|mandiri|livin|bri|brimo|bni|shopeepay|spay|jago|jenius|permata|bsi|cimb|indomaret|alfamart|alfamidi|tanggal|tgl|waktu|struk|nota|pembayaran|transaksi|penerima|pengirim|berhasil|kembalian|tunai|nominal)\b/i;
 
 const PAYMENT_KEYWORDS: Array<[string, string]> = [
   ['seabank', 'SeaBank'],
@@ -501,23 +504,67 @@ function detectCurrency(fullLower: string): string {
   return 'IDR';
 }
 
-function detectDate(lines: string[]): string | null {
-  for (const line of lines) {
-    const isoMatch = line.match(ISO_DATE_REGEX);
-    if (isoMatch) {
-      const candidate = `${isoMatch[1]}-${isoMatch[2].padStart(2, '0')}-${isoMatch[3].padStart(2, '0')}`;
-      if (isValidIsoDate(candidate)) return candidate;
-    }
-    const dmyMatch = line.match(DMY_DATE_REGEX);
-    if (dmyMatch) {
-      const d = dmyMatch[1].padStart(2, '0');
-      const m = dmyMatch[2].padStart(2, '0');
-      const rawYear = Number.parseInt(dmyMatch[3], 10);
-      const y = rawYear < 100 ? 2000 + rawYear : rawYear;
-      const candidate = `${String(y).padStart(4, '0')}-${m}-${d}`;
-      if (isValidIsoDate(candidate)) return candidate;
-    }
+function parseDateFromLine(line: string, preferDayFirst: boolean): string | null {
+  for (const isoMatch of line.matchAll(ISO_DATE_REGEX)) {
+    const candidate = `${isoMatch[1]}-${isoMatch[2].padStart(2, '0')}-${isoMatch[3].padStart(2, '0')}`;
+    if (isValidIsoDate(candidate)) return candidate;
   }
+
+  for (const m of line.matchAll(NUMERIC_DATE_REGEX)) {
+    const p1 = Number.parseInt(m[1], 10);
+    const p2 = Number.parseInt(m[2], 10);
+    const rawYear = Number.parseInt(m[3], 10);
+    const y = rawYear < 100 ? 2000 + rawYear : rawYear;
+    if (y < 2000 || y > 2099) continue;
+    if (p1 < 1 || p1 > 31 || p2 < 1 || p2 > 31) continue;
+
+    let day: number;
+    let month: number;
+    if (p1 > 12 && p2 <= 12) {
+      // Unambiguously DD/MM/YYYY
+      day = p1;
+      month = p2;
+    } else if (p2 > 12 && p1 <= 12) {
+      // Unambiguously MM/DD/YYYY (e.g. 08/20/2026)
+      month = p1;
+      day = p2;
+    } else if (p1 <= 12 && p2 <= 12) {
+      // Ambiguous: prioritize DD/MM/YYYY for Indonesian & international receipts
+      if (preferDayFirst) {
+        day = p1;
+        month = p2;
+      } else {
+        day = p1;
+        month = p2;
+      }
+    } else {
+      continue;
+    }
+
+    const candidate = `${String(y).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    if (isValidIsoDate(candidate)) return candidate;
+  }
+
+  return null;
+}
+
+function detectDate(lines: string[], fullLower: string, currency: string): string | null {
+  const preferDayFirst =
+    currency.toUpperCase() === 'IDR' || INDONESIAN_DATE_CONTEXT_REGEX.test(fullLower);
+
+  // First pass: check explicit date/time labeled lines
+  for (const line of lines) {
+    if (!DATE_LABEL_LINE_REGEX.test(line)) continue;
+    const found = parseDateFromLine(line, preferDayFirst);
+    if (found) return found;
+  }
+
+  // Second pass: scan all lines in order
+  for (const line of lines) {
+    const found = parseDateFromLine(line, preferDayFirst);
+    if (found) return found;
+  }
+
   return null;
 }
 
@@ -608,7 +655,7 @@ export function parseRawReceiptText(
 
   const fullLower = lines.join('\n').toLowerCase();
   const currency = detectCurrency(fullLower);
-  const date = detectDate(lines) ?? todayIso;
+  const date = detectDate(lines, fullLower, currency) ?? todayIso;
   const amount = detectTotalAmount(lines, currency);
   const merchant = detectMerchant(lines);
   const paymentMethod = detectPaymentMethod(fullLower);

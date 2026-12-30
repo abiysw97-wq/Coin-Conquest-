@@ -31,7 +31,7 @@ import {BulkDeleteConfirmDialog, BulkEditDialog} from './components/BulkEditDial
 import {CategoryDrillDownSheet} from './components/CategoryDrillDownSheet';
 import {ExpenseFormSheet} from './components/ExpenseFormSheet';
 import {ExpenseItemCard} from './components/ExpenseItemCard';
-import {PocketIcon} from './components/Icons';
+import {CoinConquestLogo, PocketIcon} from './components/Icons';
 import {ManageWalletsSheet} from './components/ManageWalletsSheet';
 import {PasteZoneModal} from './components/PasteZoneModal';
 import {
@@ -237,6 +237,38 @@ export default function App() {
     setExpenses(allExp);
     setWallets(allWal);
     setIsLoaded(true);
+  }, []);
+
+  // Wait explicitly for IndexedDB tx.oncomplete before refreshing React state
+  const commitExpensesTx = useCallback(async <T,>(fn: () => Promise<T>): Promise<T> => {
+    let settled = false;
+    let resolveDone: (() => void) | null = null;
+    const donePromise = new Promise<void>((resolve) => {
+      resolveDone = () => {
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      };
+    });
+
+    const result = await db.transaction('rw', db.expenses, async (tx) => {
+      tx.on('complete', () => resolveDone?.());
+      tx.on('abort', () => resolveDone?.());
+      tx.on('error', () => resolveDone?.());
+      const out = await fn();
+      // Guarantee resolution if Dexie closes synchronously before listener flush
+      return out;
+    });
+
+    // Ensure transaction's native oncomplete has fired
+    if (!settled) {
+      await Promise.race([
+        donePromise,
+        new Promise<void>((resolve) => window.setTimeout(resolve, 150)),
+      ]);
+    }
+    return result;
   }, []);
 
   useEffect(() => {
@@ -918,6 +950,90 @@ export default function App() {
     });
   };
 
+  // Ensure newly saved single/batch transaction(s) are immediately visible in the active view
+  const revealSavedTransactions = useCallback(
+    (
+      savedRecords: Array<{
+        date: string;
+        folder: string;
+        walletId: number | null;
+        categoryId: ExpenseCategoryId;
+      }>,
+    ): string | null => {
+      if (savedRecords.length === 0) return null;
+
+      const validDates = savedRecords
+        .map((r) => r.date)
+        .filter((d) => isValidIsoDate(d))
+        .sort();
+      if (validDates.length === 0) return null;
+
+      // Pocket visibility: if viewing a specific pocket that doesn't include any saved record, switch to it
+      if (activePocketName != null) {
+        const hasInActive = savedRecords.some(
+          (r) => r.folder.toLowerCase() === activePocketName.toLowerCase(),
+        );
+        if (!hasInActive) {
+          const targetPocket = savedRecords[0].folder;
+          updateSettings((prev) => ({...prev, activePocketName: targetPocket}));
+        }
+      }
+
+      // Wallet filter visibility
+      if (selectedWalletId != null) {
+        const hasInWallet = savedRecords.some((r) => r.walletId === selectedWalletId);
+        if (!hasInWallet) {
+          setSelectedWalletId(null);
+        }
+      }
+
+      // Category filter visibility
+      if (selectedCategory != null) {
+        const hasInCat = savedRecords.some((r) => r.categoryId === selectedCategory);
+        if (!hasInCat) {
+          setSelectedCategory(null);
+        }
+      }
+
+      // Clear search query if it would hide a newly saved item? Leave search untouched unless outside period
+      const anyOutside = validDates.some((d) => d < periodStartIso || d > periodEndIso);
+      if (!anyOutside) return null;
+
+      const newestDate = validDates[validDates.length - 1];
+      const oldestDate = validDates[0];
+      const targetCycleMonth = cycleStartMonthForDate(newestDate, settings.monthlyStartDay);
+
+      const distinctDays = new Set(validDates).size;
+      const [newestWeekStart, newestWeekEnd] = weekRange(newestDate);
+      const batchSpansMultipleWeeks = oldestDate < newestWeekStart || oldestDate > newestWeekEnd;
+
+      if (
+        (timeframeMode === 'DAILY' && distinctDays > 1) ||
+        (timeframeMode === 'WEEKLY' && batchSpansMultipleWeeks)
+      ) {
+        setTimeframeMode('MONTHLY');
+        updateSettings((prev) => ({...prev, lastTimeframeMode: 'MONTHLY'}));
+        setSelectedDate(newestDate);
+        setSelectedMonth(targetCycleMonth);
+        return `Monthly (${targetCycleMonth})`;
+      }
+
+      setSelectedDate(newestDate);
+      setSelectedMonth(targetCycleMonth);
+      return timeframeMode === 'MONTHLY' ? targetCycleMonth : newestDate;
+    },
+    [
+      activePocketName,
+      selectedWalletId,
+      selectedCategory,
+      periodStartIso,
+      periodEndIso,
+      settings.monthlyStartDay,
+      timeframeMode,
+      updateSettings,
+    ],
+  );
+
   const handleSaveForm = async () => {
     if (!formState) return;
     const merchant = formState.merchant.trim();
@@ -954,21 +1070,39 @@ export default function App() {
       createdAt: Date.now(),
     };
 
-    if (formState.editingId != null) {
+    const isEditing = formState.editingId != null;
+    if (isEditing) {
       const existing = expenses.find((e) => e.id === formState.editingId);
-      await db.expenses.put({
-        ...record,
-        id: formState.editingId,
-        createdAt: existing?.createdAt ?? record.createdAt,
-      });
-      showToast('Transaction updated.');
+      const editId = formState.editingId!;
+      await commitExpensesTx(() =>
+        db.expenses.put({
+          ...record,
+          id: editId,
+          createdAt: existing?.createdAt ?? record.createdAt,
+        }),
+      );
     } else {
-      await db.expenses.add(record);
-      showToast(formState.isIncome ? 'Income saved.' : 'Expense saved.');
+      await commitExpensesTx(() => db.expenses.add(record));
     }
 
+    const savedCatId = formState.categoryId;
     setFormState(null);
     await reloadDb();
+    const shiftedTo = revealSavedTransactions([
+      {
+        date: record.date,
+        folder: record.folder,
+        walletId: record.walletId,
+        categoryId: savedCatId,
+      },
+    ]);
+
+    const baseMsg = isEditing
+      ? 'Transaction updated.'
+      : record.isIncome
+        ? 'Income saved.'
+        : 'Expense saved.';
+    showToast(shiftedTo ? `${baseMsg} Showing ${shiftedTo}.` : baseMsg);
   };
 
   // Batch Save All
@@ -992,9 +1126,18 @@ export default function App() {
 
     setBatchReview({...batchReview, isSaving: true});
     const toInsert: Expense[] = [];
-    for (const item of validated) {
+    const savedMeta: Array<{
+      date: string;
+      folder: string;
+      walletId: number | null;
+      categoryId: ExpenseCategoryId;
+    }> = [];
+    const now = Date.now();
+    for (let i = 0; i < validated.length; i++) {
+      const item = validated[i];
       const receiptImageId = await saveReceiptBlob(item.previewBlob);
       URL.revokeObjectURL(item.previewUrl);
+      const folder = item.folder || primaryPocketName;
       toInsert.push({
         merchant: item.merchant.trim(),
         amount: parseAmount(item.amountInput) ?? 0,
@@ -1002,17 +1145,29 @@ export default function App() {
         date: item.date,
         category: CATEGORY_BY_ID[item.categoryId].label,
         notes: item.notes.trim(),
-        folder: item.folder || primaryPocketName,
+        folder,
         walletId: item.walletId,
         isIncome: item.isIncome,
         receiptImageId,
-        createdAt: Date.now(),
+        createdAt: now + i,
+      });
+      savedMeta.push({
+        date: item.date,
+        folder,
+        walletId: item.walletId,
+        categoryId: item.categoryId,
       });
     }
-    await db.expenses.bulkAdd(toInsert);
+
+    await commitExpensesTx(() => db.expenses.bulkAdd(toInsert));
     setBatchReview(null);
     await reloadDb();
-    showToast(`Saved ${toInsert.length} receipt(s).`);
+    const shiftedTo = revealSavedTransactions(savedMeta);
+    showToast(
+      shiftedTo
+        ? `Saved ${toInsert.length} receipt(s). Showing ${shiftedTo}.`
+        : `Saved ${toInsert.length} receipt(s).`,
+    );
   };
 
   // Delete & Undo
@@ -1025,7 +1180,7 @@ export default function App() {
   const handleConfirmDeleteExpense = async () => {
     if (!pendingDeleteExpense?.id) return;
     const target = pendingDeleteExpense;
-    await db.expenses.delete(target.id!);
+    await commitExpensesTx(() => db.expenses.delete(target.id!));
     setPendingDeleteExpense(null);
     setViewingExpense(null);
     setFormState(null);
@@ -1036,7 +1191,7 @@ export default function App() {
   const handleUndoDelete = async () => {
     if (!undoState) return;
     const restore = undoState.expenses.map(({id: _ignore, ...rest}) => rest);
-    await db.expenses.bulkAdd(restore);
+    await commitExpensesTx(() => db.expenses.bulkAdd(restore));
     setUndoState(null);
     if (undoTimerRef.current) window.clearTimeout(undoTimerRef.current);
     await reloadDb();
@@ -1075,7 +1230,7 @@ export default function App() {
     categoryId?: ExpenseCategoryId;
   }) => {
     const ids = Array.from(selectedExpenseIds);
-    await db.transaction('rw', db.expenses, async () => {
+    await commitExpensesTx(async () => {
       for (const id of ids) {
         const current = await db.expenses.get(id);
         if (!current) continue;
@@ -1099,7 +1254,7 @@ export default function App() {
   const handleBulkDeleteConfirm = async () => {
     const ids = Array.from(selectedExpenseIds);
     const deleted = expenses.filter((e) => e.id != null && selectedExpenseIds.has(e.id));
-    await db.expenses.bulkDelete(ids);
+    await commitExpensesTx(() => db.expenses.bulkDelete(ids));
     setShowBulkDeleteDialog(false);
     exitSelectionMode();
     await reloadDb();
@@ -1325,10 +1480,22 @@ export default function App() {
       });
     }
 
-    await db.expenses.bulkAdd(rowsToAdd);
+    await commitExpensesTx(() => db.expenses.bulkAdd(rowsToAdd));
     setHistoryImportPreview(null);
     await reloadDb();
-    showToast(`Imported ${rowsToAdd.length} transaction(s) into "${targetPocket}".`);
+    const shiftedTo = revealSavedTransactions(
+      rowsToAdd.map((r) => ({
+        date: r.date,
+        folder: r.folder,
+        walletId: r.walletId,
+        categoryId: categoryFromLabel(r.category, r.isIncome),
+      })),
+    );
+    showToast(
+      shiftedTo
+        ? `Imported ${rowsToAdd.length} transaction(s) into "${targetPocket}". Showing ${shiftedTo}.`
+        : `Imported ${rowsToAdd.length} transaction(s) into "${targetPocket}".`,
+    );
   };
 
   // Cycle theme mode
@@ -1355,11 +1522,7 @@ export default function App() {
         <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-2 px-4">
           {/* Left: Brand + Pocket Switcher */}
           <div className="flex min-w-0 items-center gap-2.5">
-            <img
-              src="/icon.svg"
-              alt="Coin Conquest"
-              className="h-8 w-8 shrink-0 rounded-xl shadow-sm"
-            />
+            <CoinConquestLogo className="h-8 w-8 shrink-0 drop-shadow-sm" />
             <span className="hidden truncate text-sm font-extrabold tracking-tight text-[#0A4D3A] sm:inline dark:text-[#5AD4AC]">
               {t.appName}
             </span>
